@@ -24,6 +24,7 @@ deep-offshore objects are excluded (land-extract semantics).
 """
 
 from __future__ import annotations
+from workflows.utils.geoparquet_layout import SPATIAL_ORDER, ROW_GROUP_SIZE
 
 import json
 import os
@@ -443,8 +444,9 @@ def parquet_copy_sql(code: str, output_path: str, boundaries_dir: str, snapshot_
 
     Same schema as the planet file (osm_type, osm_id, tags, bbox, geometry);
     the bbox prefilter drives row-group pruning (the planet file is
-    bbox-sorted), ST_Intersects against the simplified boundary decides
-    membership. Insertion order is preserved so subsets stay bbox-sorted.
+    spatially sorted), ST_Intersects against the simplified boundary decides
+    membership. Subsets use Hilbert ordering of bbox centers, with
+    large geometries segregated at the end.
     """
     with open(f"{boundaries_dir}/{code}.meta.json", "r", encoding="utf-8") as fh:
         meta = json.load(fh)
@@ -458,11 +460,13 @@ COPY (
     WHERE bbox.xmax >= {minx} AND bbox.xmin <= {maxx}
       AND bbox.ymax >= {miny} AND bbox.ymin <= {maxy}
       AND ST_Intersects(ST_GeomFromGeoJSON('{geometry_json}'), geometry)
+    ORDER BY {SPATIAL_ORDER}
 ) TO '{output_path}' (
     FORMAT PARQUET,
     CODEC 'zstd',
     COMPRESSION_LEVEL 6,
-    PARQUET_VERSION v2
+    PARQUET_VERSION v2,
+    ROW_GROUP_SIZE {ROW_GROUP_SIZE}
 );
 """
 
