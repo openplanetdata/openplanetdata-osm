@@ -7,6 +7,7 @@ processing, validation, and output compression.
 Schedule: Triggered by openplanetdata-osm-planet-pbf Asset
 Produces Asset: openplanetdata-osm-planet-geoparquet
 """
+from workflows.utils.geoparquet_layout import SPATIAL_ORDER, ROW_GROUP_SIZE
 
 import os
 import shutil
@@ -220,7 +221,7 @@ set +e
     INSTALL 'spatial'; LOAD 'spatial';
     SET temp_directory='$DUCKDB_TEMP_DIR';
     SET memory_limit='65GB';
-    SET preserve_insertion_order=false;
+    SET preserve_insertion_order=true;
 
     COPY (
         SELECT
@@ -241,12 +242,13 @@ set +e
             END AS geometry
         FROM '{OHSOME_DIR}/contributions/*.parquet'
         WHERE status = 'latest'
-        ORDER BY bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax
+        ORDER BY {SPATIAL_ORDER}
     ) TO '{PARQUET_PATH}.tmp' (
         FORMAT PARQUET,
         CODEC 'zstd',
         COMPRESSION_LEVEL 6,
-        PARQUET_VERSION v2
+        PARQUET_VERSION v2,
+        ROW_GROUP_SIZE {ROW_GROUP_SIZE}
     );
 "
 DUCKDB_EXIT=$?
