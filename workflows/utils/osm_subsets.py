@@ -66,10 +66,16 @@ OSMIUM_IMAGE = "docker.io/iboates/osmium:1.19.0"
 # DuckDB's allocator limit does not include every allocation or filesystem
 # cache page charged to the container. Keep both an internal working-memory
 # limit and a larger cgroup cap, and leave CPU capacity for the edge worker's
-# heartbeat and the host control plane.
-PARQUET_CONTAINER_MEM_LIMIT = "64g"
-PARQUET_DUCKDB_MEMORY_LIMIT = "32GB"
+# heartbeat and the host control plane. These three values are the envelope of
+# the whole GeoParquet phase: extractions running side by side share it (see
+# run_parquet_batch), so the phase never uses more than one container did.
+PARQUET_CONTAINER_MEM_GIB = 64
+PARQUET_DUCKDB_MEMORY_GIB = 32
 PARQUET_DUCKDB_THREADS = 24
+
+# Printed on stderr by shell containers so run_in_container can report how much
+# memory a step really used (the caps above are sized from such measurements).
+PEAK_MEMORY_MARKER = "__peak_memory_bytes__="
 
 # Cap for containers whose callers pass no explicit limit (DuckDB install,
 # small verification queries). Nothing on the shared cortex host may run
@@ -121,6 +127,7 @@ def run_in_container(
     stdout_only: bool = False,
     mem_limit: str = DEFAULT_MEM_LIMIT,
     shell: bool = True,
+    label: str | None = None,
 ) -> bytes:
     """Run a command in a Docker container with the /data mount.
 
@@ -134,6 +141,10 @@ def run_in_container(
     docker.errors.ContainerError on non-zero exit. By default cmd runs through
     bash; set shell=False for images that expose their CLI as the entrypoint.
     Returns the stdout logs (plus stderr unless stdout_only).
+
+    With a label, a shell container also reports its peak memory (cgroup v2
+    memory.peak) as "{label} peak memory: X GiB (cap Y)", including when the
+    command fails, e.g. after hitting the cap.
     """
     import docker
     from docker.errors import ContainerError
@@ -149,6 +160,11 @@ def run_in_container(
     if shell:
         if not isinstance(cmd, str):
             raise TypeError("shell commands must be strings")
+        if label is not None:
+            # An EXIT trap reports on every way out (failure, exit, set -e)
+            # and leaves the command's exit status untouched.
+            report = f'echo "{PEAK_MEMORY_MARKER}$(cat /sys/fs/cgroup/memory.peak 2>/dev/null)" >&2'
+            cmd = f"trap {shlex.quote(report)} EXIT\n{cmd}"
         container_command: str | list[str] = f"bash -c {shlex.quote(cmd)}"
     else:
         container_command = cmd
@@ -165,12 +181,31 @@ def run_in_container(
     )
     try:
         status = container.wait()["StatusCode"]
+        if label is not None and shell:
+            _report_peak_memory(container, label, mem_limit)
         if status != 0:
             output = container.logs(stdout=True, stderr=True)
             raise ContainerError(container, status, cmd, image, output)
         return container.logs(stdout=True, stderr=not stdout_only)
     finally:
         container.remove(force=True)
+
+
+def _report_peak_memory(container: Any, label: str, mem_limit: str) -> None:
+    """Print the peak memory a finished shell container reported on stderr.
+
+    Best effort: a missing marker (cgroup v1 host, shell killed) or an
+    unreadable log must never fail the step being measured.
+    """
+    try:
+        stderr = container.logs(stdout=False, stderr=True).decode(errors="replace")
+        for line in reversed(stderr.splitlines()):
+            if line.startswith(PEAK_MEMORY_MARKER):
+                peak_gib = int(line[len(PEAK_MEMORY_MARKER):]) / 2**30
+                print(f"{label} peak memory: {peak_gib:.1f} GiB (cap {mem_limit})")
+                return
+    except Exception:
+        pass
 
 
 def _geometry_bbox(geometry: dict) -> tuple[float, float, float, float]:
@@ -366,7 +401,8 @@ def build_subset_files(
                 "--area", f"{boundaries_dir}/{code}.prepared.geojson",
                 "-f", "pbf",
             ])
-            run_in_container(f"{query} > {shlex.quote(query_output_path)}", mem_limit=gol_mem_limit)
+            run_in_container(f"{query} > {shlex.quote(query_output_path)}", mem_limit=gol_mem_limit,
+                             label=f"[{code}] gol query")
 
             if os.path.getsize(query_output_path) < EMPTY_PBF_THRESHOLD_BYTES:
                 print(f"[{code}] Empty extract ({os.path.getsize(query_output_path)} bytes), skipping")
@@ -418,11 +454,11 @@ def build_subset_files(
 
         print(f"[{code}] gol build")
         build = shlex.join(["gol", "build", "--yes", gol_path, pbf_path])
-        run_in_container(build, env={"TMPDIR": tmp_dir}, mem_limit=gol_mem_limit)
+        run_in_container(build, env={"TMPDIR": tmp_dir}, mem_limit=gol_mem_limit, label=f"[{code}] gol build")
 
         print(f"[{code}] gol save")
         save = shlex.join(["gol", "save", gol_path, gob_path])
-        run_in_container(save, mem_limit=gol_mem_limit)
+        run_in_container(save, mem_limit=gol_mem_limit, label=f"[{code}] gol save")
 
         shutil.rmtree(tmp_dir, ignore_errors=True)
         with open(marker_path, "w", encoding="utf-8") as fh:
@@ -472,61 +508,115 @@ COPY (
 """
 
 
-def run_parquet_batch(codes: list[str], level_dir: str, boundaries_dir: str, snapshot_parquet: str, work_dir: str) -> set[str]:
-    """Extract subset GeoParquet files for a batch of codes in one DuckDB session.
+def _extract_parquet(
+    code: str,
+    level_dir: str,
+    boundaries_dir: str,
+    snapshot_parquet: str,
+    work_dir: str,
+    share: int = 1,
+) -> bool:
+    """Extract one subset GeoParquet in its own DuckDB container.
 
-    Codes are processed one COPY at a time so a single failure doesn't kill the
-    batch. Returns the set of failed codes.
+    share is the number of extractions running side by side: this one gets
+    1/share of the GeoParquet memory and thread envelope. Thread-safe. Returns
+    True on success.
     """
-    failed: set[str] = set()
-    for code in codes:
-        parquet_path = f"{level_dir}/{code}/{code}-latest.osm.parquet"
-        tmp_path = f"{parquet_path}.tmp"
-        # Safe existence check: the final path only ever appears via the
-        # rename below, so it can never be a truncated partial file.
-        if os.path.exists(parquet_path):
-            print(f"[{code}] Parquet already extracted, skipping")
-            continue
-        sql_path = f"{level_dir}/{code}/extract.sql"
+    subset_dir = f"{level_dir}/{code}"
+    parquet_path = f"{subset_dir}/{code}-latest.osm.parquet"
+    tmp_path = f"{parquet_path}.tmp"
+    sql_path = f"{subset_dir}/extract.sql"
+    # One spill directory per extraction: concurrent DuckDB processes number
+    # their temporary files the same way and must not share one.
+    temp_dir = f"{subset_dir}/.duckdb-temp"
+    mem_limit = f"{PARQUET_CONTAINER_MEM_GIB // share}g"
+    try:
+        os.makedirs(temp_dir, exist_ok=True)
         # extension_directory must be set BEFORE INSTALL: the container user
         # has no writable HOME, and the cache avoids ~3,000 re-downloads.
         with open(sql_path, "w", encoding="utf-8") as fh:
             fh.write(f"""
 SET extension_directory='{work_dir}/.duckdb-extensions';
-SET temp_directory='{work_dir}/.duckdb-temp';
+SET temp_directory='{temp_dir}';
 INSTALL 'spatial'; LOAD 'spatial';
-SET memory_limit='{PARQUET_DUCKDB_MEMORY_LIMIT}';
-SET threads={PARQUET_DUCKDB_THREADS};
+SET memory_limit='{PARQUET_DUCKDB_MEMORY_GIB // share}GB';
+SET threads={max(1, PARQUET_DUCKDB_THREADS // share)};
 {parquet_copy_sql(code, tmp_path, boundaries_dir, snapshot_parquet)}
 """)
-        try:
-            print(f"[{code}] duckdb parquet extract")
-            run_in_container(
-                f"{work_dir}/duckdb -f {shlex.quote(sql_path)}",
-                env={"HOME": work_dir},
-                mem_limit=PARQUET_CONTAINER_MEM_LIMIT,
-            )
-            os.rename(tmp_path, parquet_path)
-            os.remove(sql_path)
-        except Exception as e:
-            from docker.errors import ContainerError
+        print(f"[{code}] duckdb parquet extract")
+        run_in_container(
+            f"{work_dir}/duckdb -f {shlex.quote(sql_path)}",
+            env={"HOME": work_dir},
+            mem_limit=mem_limit,
+            label=f"[{code}] duckdb parquet extract",
+        )
+        os.rename(tmp_path, parquet_path)
+        os.remove(sql_path)
+        return True
+    except Exception as e:
+        from docker.errors import ContainerError
 
-            if isinstance(e, ContainerError):
-                stderr = e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
-                print(f"[{code}] Parquet extraction failed (exit {e.exit_status}):\n{stderr.strip()}")
-            else:
-                print(f"[{code}] Parquet extraction failed: {e}")
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-            failed.add(code)
-    return failed
+        if isinstance(e, ContainerError):
+            stderr = e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
+            print(f"[{code}] Parquet extraction failed (exit {e.exit_status}, cap {mem_limit}):\n{stderr.strip()}")
+        else:
+            print(f"[{code}] Parquet extraction failed: {e}")
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        return False
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def run_parquet_batch(
+    codes: list[str],
+    level_dir: str,
+    boundaries_dir: str,
+    snapshot_parquet: str,
+    work_dir: str,
+    workers: int = 1,
+) -> set[str]:
+    """Extract subset GeoParquet files for a batch of codes.
+
+    Each code runs in its own DuckDB container, so a single failure doesn't
+    kill the batch. Up to workers containers run side by side and split the
+    GeoParquet memory and thread envelope between them: most extractions are
+    small and dominated by fixed costs (container start, reading the planet
+    file's footer), so they gain nothing from a whole envelope each. An
+    extraction that fails with its reduced share (a large subset) is retried
+    alone with the full envelope. Returns the set of failed codes.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    pending = []
+    for code in codes:
+        # Safe existence check: the final path only ever appears via a
+        # rename, so it can never be a truncated partial file.
+        if os.path.exists(f"{level_dir}/{code}/{code}-latest.osm.parquet"):
+            print(f"[{code}] Parquet already extracted, skipping")
+        else:
+            pending.append(code)
+
+    def extract(code: str, share: int) -> bool:
+        return _extract_parquet(code, level_dir, boundaries_dir, snapshot_parquet, work_dir, share=share)
+
+    share = min(workers, len(pending))
+    if share > 1:
+        with ThreadPoolExecutor(max_workers=share) as executor:
+            succeeded = list(executor.map(lambda code: extract(code, share), pending))
+        pending = [code for code, ok in zip(pending, succeeded) if not ok]
+        if pending:
+            print(f"Retrying {len(pending)} extraction(s) alone with the full memory envelope: {pending}")
+
+    return {code for code in pending if not extract(code, 1)}
 
 
 def upload_subset(code: str, name: str, level: str, level_dir: str, hook) -> str | None:
     """Upload the four subset files for one code using a pre-created R2IndexHook.
 
-    Must run on the main Airflow task thread (the hook needs the task context).
-    Returns the code on failure, None on success.
+    Thread-safe once the hook's client exists: only hook.get_conn() needs the
+    Airflow task context, so the caller resolves it on the main task thread
+    first. Returns the code on failure, None on success.
     """
     subset_dir = f"{level_dir}/{code}"
     try:
@@ -566,6 +656,8 @@ def process_subset_batch(
     snapshot_pbf: str | None = None,
     refilter_gol_pbf: bool = False,
     gol_mem_limit: str = GOL_MEM_LIMIT,
+    parquet_workers: int = 1,
+    upload_workers: int = 1,
 ) -> None:
     """Full pipeline for one batch: build PBF/GOL/GOB, extract parquet, upload.
 
@@ -574,6 +666,10 @@ def process_subset_batch(
     refilter_gol_pbf removes recursive relation closure from gol-produced PBFs.
     Up to build_workers gol containers capped at gol_mem_limit run at once, so
     the calling task must reserve build_workers x gol_mem_limit pool slots.
+    The later phases stay inside that reservation whatever their worker
+    counts: parquet_workers DuckDB containers share one GeoParquet envelope
+    (64g), and each of the upload_workers in-process uploads buffers at most
+    ~2 GiB of multipart parts.
     Raises AirflowException when any code fails; skipped codes (empty extracts)
     are reported but do not fail the batch. Uploaded subset outputs are removed
     to bound disk usage; a {code}.done marker records success.
@@ -613,18 +709,30 @@ def process_subset_batch(
         print(f"Skipped {len(skipped)} empty extract(s): {sorted(skipped)}")
 
     parquet_codes = [c for c in codes if c not in failed and c not in skipped]
-    failed |= run_parquet_batch(parquet_codes, level_dir, boundaries_dir, snapshot_parquet, work_dir)
+    failed |= run_parquet_batch(
+        parquet_codes, level_dir, boundaries_dir, snapshot_parquet, work_dir, workers=parquet_workers,
+    )
 
     hook = R2IndexHook(r2index_conn_id=r2index_conn_id)
-    for code in codes:
-        if code in failed or code in skipped:
-            continue
-        if upload_subset(code, names.get(code, code), level, level_dir, hook) is None:
-            with open(f"{level_dir}/{code}.done", "w", encoding="utf-8") as fh:
-                fh.write(done_marker_value)
-            shutil.rmtree(f"{level_dir}/{code}", ignore_errors=True)
-        else:
-            failed.add(code)
+    # Resolving the Airflow connection needs the task context, so it happens
+    # here on the main thread; the client it returns is safe to share.
+    hook.get_conn()
+
+    def upload_and_finalize(code: str) -> str | None:
+        if upload_subset(code, names.get(code, code), level, level_dir, hook) is not None:
+            return code
+        with open(f"{level_dir}/{code}.done", "w", encoding="utf-8") as fh:
+            fh.write(done_marker_value)
+        shutil.rmtree(f"{level_dir}/{code}", ignore_errors=True)
+        return None
+
+    upload_codes = [code for code in codes if code not in failed and code not in skipped]
+    # The first upload runs alone: it makes the client create its boto3
+    # storage, which must not be initialised from several threads at once.
+    upload_results = [upload_and_finalize(code) for code in upload_codes[:1]]
+    with ThreadPoolExecutor(max_workers=max(1, upload_workers)) as executor:
+        upload_results += executor.map(upload_and_finalize, upload_codes[1:])
+    failed |= {code for code in upload_results if code is not None}
 
     if failed:
         raise AirflowException(f"{len(failed)}/{len(codes)} subset(s) failed: {sorted(failed)}")

@@ -65,6 +65,13 @@ COUNTRY_BATCH_SIZE = 8
 # countries cannot exhaust the 124 GiB edge host when a control-plane or other
 # Docker workload is also present.
 BUILD_WORKERS = 1
+# GeoParquet extractions and uploads of a country batch run side by side. The
+# DuckDB containers split the single 64g envelope (32g each; a country that
+# needs more is retried alone with all of it) and uploads run in-process, so
+# neither changes the Process Batch reservation. Continent batches hold one
+# subset and are unaffected.
+PARQUET_WORKERS = 2
+UPLOAD_WORKERS = 4
 # One GDAL container at a time: each is capped at BOUNDARY_PREP_MEM_LIMIT
 # (64g) and the planet-scale continent boundaries need that headroom.
 BOUNDARY_PREP_WORKERS = 1
@@ -72,7 +79,7 @@ BOUNDARY_PREP_WORKERS = 1
 # Cortex pool reservations in GiB. Prepare Boundaries json-loads the planet
 # aggregates in-process (several GiB each) before running the GDAL containers.
 # Process Batch runs BUILD_WORKERS gol containers capped at GOL_MEM_LIMIT
-# (100g); its osmium (32g) and DuckDB (64g) containers run one at a time and
+# (100g); its osmium (32g) container and its DuckDB containers (64g in total)
 # stay below that.
 PREPARE_BOUNDARIES_POOL_SLOTS = 80
 PROCESS_BATCH_POOL_SLOTS = BUILD_WORKERS * 100
@@ -255,6 +262,8 @@ with DAG(
             build_workers=BUILD_WORKERS,
             snapshot_pbf=SNAPSHOT_PBF if batch["level"] == "continents" else None,
             refilter_gol_pbf=batch["level"] == "countries",
+            parquet_workers=PARQUET_WORKERS,
+            upload_workers=UPLOAD_WORKERS,
         )
 
     @task(task_display_name="Report Failures", trigger_rule="all_done")

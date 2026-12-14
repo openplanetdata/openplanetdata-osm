@@ -53,11 +53,17 @@ GOL_MEM_LIMIT_GIB = 56
 # 16g cap each replace the 64g cap sized for continent boundaries.
 BOUNDARY_PREP_WORKERS = 4
 BOUNDARY_PREP_MEM_LIMIT_GIB = 16
+# Region GeoParquet extractions and uploads are thousands of few-second jobs:
+# run several side by side. The DuckDB containers split the single 64g
+# envelope (16g each) and uploads run in-process, so neither changes the
+# Process Batch reservation.
+PARQUET_WORKERS = 4
+UPLOAD_WORKERS = 8
 
 # Cortex pool reservations in GiB. Prepare Boundaries json-loads the planet
 # regions aggregate in-process (~16 GiB headroom) besides its GDAL containers.
-# Process Batch runs BUILD_WORKERS gol containers; its DuckDB container (64g)
-# runs afterwards and stays below that.
+# Process Batch runs BUILD_WORKERS gol containers; its DuckDB containers (64g
+# in total) run afterwards and stay below that.
 PREPARE_BOUNDARIES_POOL_SLOTS = BOUNDARY_PREP_WORKERS * BOUNDARY_PREP_MEM_LIMIT_GIB + 16
 PROCESS_BATCH_POOL_SLOTS = BUILD_WORKERS * GOL_MEM_LIMIT_GIB
 DOWNLOAD_POOL_SLOTS = 2
@@ -189,6 +195,8 @@ with DAG(
             r2index_conn_id=R2INDEX_CONNECTION_ID,
             build_workers=BUILD_WORKERS,
             gol_mem_limit=f"{GOL_MEM_LIMIT_GIB}g",
+            parquet_workers=PARQUET_WORKERS,
+            upload_workers=UPLOAD_WORKERS,
         )
 
     @task(task_display_name="Report Failures", trigger_rule="all_done")
