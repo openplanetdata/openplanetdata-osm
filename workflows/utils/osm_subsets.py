@@ -38,6 +38,7 @@ from openplanetdata.airflow.defaults import (
     R2_BUCKET,
 )
 
+from workflows.utils.geoparquet_layout import ROW_GROUP_SIZE, ROW_GROUP_SIZE_BYTES
 from workflows.utils.versions import DUCKDB_VERSION  # noqa: F401 (re-exported to the subset DAGs)
 
 BOUNDARY_BUFFER_DEG = 0.02
@@ -443,8 +444,10 @@ def parquet_copy_sql(code: str, output_path: str, boundaries_dir: str, snapshot_
 
     Same schema as the planet file (osm_type, osm_id, tags, bbox, geometry);
     the bbox prefilter drives row-group pruning (the planet file is
-    bbox-sorted), ST_Intersects against the simplified boundary decides
-    membership. Insertion order is preserved so subsets stay bbox-sorted.
+    spatially sorted), ST_Intersects against the simplified boundary decides
+    membership. There is deliberately no ORDER BY: insertion order is
+    preserved, so subsets inherit the planet layout (Hilbert order of bbox
+    centers, large geometries at the end) without a per-subset sort.
     """
     with open(f"{boundaries_dir}/{code}.meta.json", "r", encoding="utf-8") as fh:
         meta = json.load(fh)
@@ -462,7 +465,9 @@ COPY (
     FORMAT PARQUET,
     CODEC 'zstd',
     COMPRESSION_LEVEL 6,
-    PARQUET_VERSION v2
+    PARQUET_VERSION v2,
+    ROW_GROUP_SIZE {ROW_GROUP_SIZE},
+    ROW_GROUP_SIZE_BYTES '{ROW_GROUP_SIZE_BYTES}'
 );
 """
 
