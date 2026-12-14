@@ -38,7 +38,7 @@ from openplanetdata.airflow.defaults import (
     R2_BUCKET,
 )
 
-from workflows.utils.geoparquet_layout import ROW_GROUP_SIZE
+from workflows.utils.geoparquet_layout import ROW_GROUP_SIZE, ROW_GROUP_SIZE_BYTES
 from workflows.utils.versions import DUCKDB_VERSION  # noqa: F401 (re-exported to the subset DAGs)
 
 BOUNDARY_BUFFER_DEG = 0.02
@@ -466,7 +466,8 @@ COPY (
     CODEC 'zstd',
     COMPRESSION_LEVEL 6,
     PARQUET_VERSION v2,
-    ROW_GROUP_SIZE {ROW_GROUP_SIZE}
+    ROW_GROUP_SIZE {ROW_GROUP_SIZE},
+    ROW_GROUP_SIZE_BYTES '{ROW_GROUP_SIZE_BYTES}'
 );
 """
 

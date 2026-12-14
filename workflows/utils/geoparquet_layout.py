@@ -1,5 +1,9 @@
 """Shared physical layout for OSM GeoParquet exports."""
 ROW_GROUP_SIZE = 122880
+# Also cap row groups by size: large geometries are sorted to the end of the
+# file, and a row group holding 122,880 of them weighs gigabytes and spans the
+# globe, so every spatial query would have to read it.
+ROW_GROUP_SIZE_BYTES = "256MB"
 # Fixed global bounds ensure comparable keys across regional extracts.
 # Use bbox centers, not geometry transformations; null keys sort last.
 # The (x, y, bounds) overload is used on purpose: the geometry overload aborts
