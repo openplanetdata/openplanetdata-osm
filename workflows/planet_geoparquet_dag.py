@@ -7,7 +7,6 @@ processing, validation, and output compression.
 Schedule: Triggered by openplanetdata-osm-planet-pbf Asset
 Produces Asset: openplanetdata-osm-planet-geoparquet
 """
-from workflows.utils.geoparquet_layout import SPATIAL_ORDER, ROW_GROUP_SIZE
 
 import os
 import shutil
@@ -36,6 +35,7 @@ _BUNDLE_ROOT = str(Path(__file__).resolve().parent.parent)
 if _BUNDLE_ROOT not in sys.path:
     sys.path.insert(0, _BUNDLE_ROOT)
 
+from workflows.utils.geoparquet_layout import ROW_GROUP_SIZE, SPATIAL_ORDER  # noqa: E402
 from workflows.utils.versions import DUCKDB_VERSION  # noqa: E402
 
 OHSOME_PLANET_VERSION = "1.3.1"
@@ -221,7 +221,7 @@ set +e
     INSTALL 'spatial'; LOAD 'spatial';
     SET temp_directory='$DUCKDB_TEMP_DIR';
     SET memory_limit='65GB';
-    SET preserve_insertion_order=true;
+    SET preserve_insertion_order=false;
 
     COPY (
         SELECT
